@@ -1,148 +1,60 @@
 # Redis Clone in Go
 
-A production-quality Redis clone built from scratch in Go, implementing the RESP (Redis Serialization Protocol) v2. Fully compatible with `redis-cli` and standard Redis client libraries.
+A production-quality Redis clone built from scratch in Go, implementing the RESP (Redis Serialization Protocol) v2. Fully compatible with redis-cli and standard Redis client libraries. Zero external dependencies.
 
-## Features
+## Architecture
 
-### Supported Commands (60+)
+The system follows a 4-layer architecture where each layer has a single responsibility and communicates only with the layer directly below it.
 
-| Category | Commands |
-|---|---|
-| **Connection** | `PING`, `ECHO`, `QUIT`, `SELECT`, `COMMAND`, `DBSIZE`, `FLUSHDB` |
-| **Strings** | `SET` (EX/PX/NX/XX), `GET`, `MSET`, `MGET`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `APPEND`, `STRLEN` |
-| **Keys** | `DEL`, `EXISTS`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `TYPE`, `KEYS`, `RENAME`, `PERSIST` |
-| **Lists** | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX` |
-| **Sets** | `SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`, `SCARD`, `SUNION`, `SINTER`, `SDIFF` |
-| **Hashes** | `HSET`, `HGET`, `HDEL`, `HEXISTS`, `HGETALL`, `HLEN`, `HKEYS`, `HVALS` |
-| **Sorted Sets** | `ZADD`, `ZREM`, `ZSCORE`, `ZRANK`, `ZRANGE`, `ZCARD`, `ZCOUNT` |
-| **Pub/Sub** | `SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH` |
-| **Persistence** | `SAVE`, `BGSAVE` |
-| **Server** | `INFO`, `CONFIG GET/SET`, `CLIENT` |
+The **TCP Server** sits at the top and manages client connections using a goroutine-per-connection model. Each incoming connection is handled in its own goroutine, allowing thousands of concurrent clients. The server handles graceful shutdown through OS signal interception (SIGINT, SIGTERM) and waits for all active clients to finish before exiting.
 
-### Architecture
+The **RESP Protocol Layer** handles parsing and serialization of the Redis Serialization Protocol v2. The Reader supports both binary RESP arrays (used by client libraries) and inline commands (used by telnet and debugging). The Writer uses buffered I/O with 64KB buffers to minimize system calls and maximize throughput.
 
-```
-┌──────────────────────────────────────────────────┐
-│                    TCP Server                     │
-│               (goroutine-per-conn)                │
-├──────────────────────────────────────────────────┤
-│              RESP Protocol Layer                  │
-│           (reader.go / writer.go)                 │
-├──────────────────────────────────────────────────┤
-│               Command Registry                    │
-│        (dispatch + arity validation)              │
-├──────────────────────────────────────────────────┤
-│             In-Memory Storage                     │
-│   (RWMutex · 16 databases · lazy+active expiry)  │
-├────────────────────┬─────────────────────────────┤
-│   Pub/Sub Broker   │    AOF Persistence           │
-│  (channel fan-out) │ (write-ahead log + replay)   │
-└────────────────────┴─────────────────────────────┘
-```
+The **Command Registry** acts as the dispatch layer. It maps command names to handler functions, validates argument counts (arity checking), and routes execution to the appropriate handler. Commands are registered at startup and looked up in constant time via a hash map. The registry supports 60+ commands across strings, lists, sets, hashes, sorted sets, pub/sub, and server management.
 
-## Quick Start
+The **In-Memory Storage Engine** provides thread-safe data storage using sync.RWMutex to maximize read concurrency. It supports 16 independent databases (matching Redis default), and implements two expiration strategies. Lazy expiration checks TTL on every key access and removes expired keys on the spot. Active expiration runs a background goroutine that sweeps all databases every 100ms, using a two-phase locking approach (read lock to collect expired keys, then write lock to delete them) to minimize lock contention.
 
-```bash
-# Build
-make build
+Two additional subsystems run alongside the main layers. The **Pub/Sub Broker** manages channel subscriptions and message fan-out using buffered channels (256 messages per subscriber). Messages are delivered non-blocking to prevent slow subscribers from impacting system performance. The **AOF Persistence** module provides write-ahead logging by appending every write command in RESP format to an append-only file. On startup, the server replays the AOF file to restore state from the previous session.
 
-# Run the server
-make run
+## Supported Commands
 
-# Connect with redis-cli (in another terminal)
-redis-cli -p 6379
+**Connection and Server** - PING, ECHO, QUIT, SELECT, DBSIZE, FLUSHDB, COMMAND, INFO, CONFIG GET/SET, CLIENT SETNAME/GETNAME/ID
 
-# Or use the built-in CLI client
-make run-cli
-```
+**Strings** - SET (with EX, PX, NX, XX options), GET, MSET, MGET, INCR, DECR, INCRBY, DECRBY, APPEND, STRLEN
 
-## Usage Examples
+**Keys** - DEL, EXISTS, EXPIRE, PEXPIRE, TTL, PTTL, TYPE, KEYS, RENAME, PERSIST
 
-```bash
-# Strings
-127.0.0.1:6379> SET greeting "Hello, World!" EX 60
-OK
-127.0.0.1:6379> GET greeting
-"Hello, World!"
-127.0.0.1:6379> TTL greeting
-(integer) 59
+**Lists** - LPUSH, RPUSH, LPOP, RPOP, LLEN, LRANGE, LINDEX
 
-# Lists
-127.0.0.1:6379> RPUSH tasks "write code" "review PR" "deploy"
-(integer) 3
-127.0.0.1:6379> LRANGE tasks 0 -1
-1) "write code"
-2) "review PR"
-3) "deploy"
+**Sets** - SADD, SREM, SISMEMBER, SMEMBERS, SCARD, SUNION, SINTER, SDIFF
 
-# Sets
-127.0.0.1:6379> SADD languages go python rust
-(integer) 3
-127.0.0.1:6379> SMEMBERS languages
-1) "go"
-2) "python"
-3) "rust"
+**Hashes** - HSET, HGET, HDEL, HEXISTS, HGETALL, HLEN, HKEYS, HVALS
 
-# Hashes
-127.0.0.1:6379> HSET user:1 name "Alice" email "alice@example.com"
-(integer) 2
-127.0.0.1:6379> HGETALL user:1
-1) "name"
-2) "Alice"
-3) "email"
-4) "alice@example.com"
+**Sorted Sets** - ZADD, ZREM, ZSCORE, ZRANK, ZRANGE (with WITHSCORES), ZCARD, ZCOUNT
 
-# Sorted Sets
-127.0.0.1:6379> ZADD leaderboard 100 alice 200 bob 150 charlie
-(integer) 3
-127.0.0.1:6379> ZRANGE leaderboard 0 -1 WITHSCORES
-1) "alice"
-2) "100"
-3) "charlie"
-4) "150"
-5) "bob"
-6) "200"
+**Pub/Sub** - SUBSCRIBE, UNSUBSCRIBE, PUBLISH
 
-# Pub/Sub
-127.0.0.1:6379> SUBSCRIBE notifications
-# In another terminal:
-127.0.0.1:6379> PUBLISH notifications "system update!"
-```
-
-## Configuration
-
-| Environment Variable | Default | Description |
-|---|---|---|
-| `REDIS_PORT` | `6379` | TCP listening port |
-| `REDIS_HOST` | `0.0.0.0` | Bind address |
-| `REDIS_AOF_ENABLED` | `false` | Enable append-only file persistence |
+**Persistence** - SAVE, BGSAVE
 
 ## Project Structure
 
-```
-├── cmd/
-│   ├── server/main.go         # Server entry point
-│   └── cli/main.go            # Interactive CLI client
-├── internal/
-│   ├── config/config.go       # Server configuration
-│   ├── server/server.go       # TCP server + connection handler
-│   ├── protocol/              # RESP parser & serializer
-│   ├── command/               # All command handlers (one file per type)
-│   ├── storage/               # In-memory engine + expiration
-│   ├── pubsub/broker.go       # Pub/Sub message broker
-│   └── persistence/aof.go     # AOF write-ahead logging
-├── Makefile
-└── README.md
-```
+The project follows the standard Go project layout. The cmd directory contains the two entry points. cmd/server/main.go is the server binary that starts the TCP listener, prints the startup banner, and handles OS signals for graceful shutdown. cmd/cli/main.go is an interactive REPL client that connects over TCP and supports quoted string parsing for arguments with spaces.
 
-## Development
+The internal directory contains all business logic, organized by responsibility. internal/config/config.go manages server configuration with defaults and environment variable overrides. internal/server/server.go implements the TCP server, connection lifecycle, pub/sub message delivery loop, and AOF replay on startup. internal/protocol contains the RESP parser (reader.go), serializer (writer.go), and value types (types.go). internal/command has one file per command category (string_commands.go, list_commands.go, set_commands.go, hash_commands.go, sorted_set_commands.go, pubsub_commands.go, server_commands.go, persistence_commands.go) plus the central registry.go for dispatch. internal/storage contains the Engine interface (engine.go), the in-memory implementation (memory.go), data entry types (entry.go), and the background expiration manager (expiry.go). internal/pubsub/broker.go handles channel subscriptions and message delivery. internal/persistence/aof.go manages the append-only file for durability.
 
-```bash
-make test    # Run tests with race detector
-make vet     # Static analysis
-make fmt     # Format code
-make clean   # Remove build artifacts
-```
+## Quick Start
+
+Build the server and CLI binaries by running make build. Start the server with make run. Connect using redis-cli in another terminal, or use the built-in client with make run-cli. The server listens on port 6379 by default.
+
+For Docker, run make docker-up to build and start the container, make docker-logs to follow output, and make docker-down to stop it.
+
+## Configuration
+
+The server reads configuration from environment variables. REDIS_PORT (default 6379) sets the TCP listening port. REDIS_HOST (default 0.0.0.0) sets the bind address. REDIS_AOF_ENABLED (default false) enables append-only file persistence when set to true or 1.
+
+## Testing
+
+The project includes 270 tests across all packages with race detection enabled. Run make test for a quick pass/fail summary, make test-verbose for detailed output, or make test-cover to generate an HTML coverage report.
 
 ## License
 
